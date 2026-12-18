@@ -27,7 +27,10 @@ GUARD_TIMEOUT = 1.5
 PRIORITIES = {"heal": 0, "macro": 1, "loot": 2, "repeater": 3, "normal": 4, "rune_maker": 5, "fishing": 6,
               "stacker": 7}
 LLMHF_ANY_INJECTED = 0x1 | 0x2
-MOUSE_UP_FLAGS = {0x0202: 0x0004, 0x0205: 0x0010, 0x0208: 0x0040}  # mensagem do soltar -> mouse_event
+MOUSE_UP_FLAGS = {0x0202: 0x0004, 0x0205: 0x0010}  # mensagem do soltar -> mouse_event
+# Rodinha e laterais não mexem no cursor e servem de hotkey: se o soltar fosse engolido,
+# o Windows acharia que o botão continua apertado e o próximo aperto não contaria.
+HOTKEY_BUTTON_MESSAGES = (0x0207, 0x0208, 0x020B, 0x020C)
 DEFAULT_INPUT = {"pause_ms": 30, "server_wait": 2.0, "diagnostic": False}
 GA_ROOT = 2
 MOUSEEVENTF_MOVE = 0x0001
@@ -175,7 +178,7 @@ class MouseBlocker:
             listener = None
 
             def only_ours(msg, data):
-                if data.flags & LLMHF_ANY_INJECTED:
+                if data.flags & LLMHF_ANY_INJECTED or msg in HOTKEY_BUTTON_MESSAGES:
                     return True
                 if msg in MOUSE_UP_FLAGS:
                     swallowed.add(MOUSE_UP_FLAGS[msg])
@@ -201,6 +204,34 @@ class MouseBlocker:
         for flag in self._swallowed:
             ctypes.windll.user32.mouse_event(flag, 0, 0, 0, 0)
         self._swallowed = set()
+
+
+RIGHT_CLICK_GRACE = 0.05
+_right_click_until = 0.0
+
+
+def right_click_is_ours() -> bool:
+    """True enquanto o botão direito apertado é um clique do bot, e não da pessoa."""
+    return time.monotonic() < _right_click_until
+
+
+@contextlib.contextmanager
+def _pressed(button: str):
+    """Aperta o botão de verdade e sempre solta no fim."""
+    global _right_click_until
+    mouse_event = ctypes.windll.user32.mouse_event
+    down, up = MOUSE_FLAGS[button]
+    if button == "right":
+        _right_click_until = float("inf")  # antes de apertar, para ninguém ver o aperto sem dono
+    try:
+        mouse_event(down, 0, 0, 0, 0)
+        try:
+            yield
+        finally:
+            mouse_event(up, 0, 0, 0, 0)
+    finally:
+        if button == "right":
+            _right_click_until = time.monotonic() + RIGHT_CLICK_GRACE
 
 
 def use_messages(am, background: bool) -> bool:
@@ -454,16 +485,11 @@ class ActionManager:
         posição anterior e, ao ver o mouse andar com ele apertado, arrastar o
         item. Por isso o movimento é de verdade e há um quadro de espera antes
         de apertar e antes de seguir."""
-        mouse_event = ctypes.windll.user32.mouse_event
-        down, up = MOUSE_FLAGS[button]
         with self.lock:
             self._move_cursor(*self.client_to_screen(pos))
             time.sleep(self.pause)
-            mouse_event(down, 0, 0, 0, 0)
-            try:
+            with _pressed(button):
                 time.sleep(self.pause)
-            finally:
-                mouse_event(up, 0, 0, 0, 0)
             time.sleep(self.pause)
 
     def _move_cursor(self, x, y) -> None:
@@ -476,16 +502,11 @@ class ActionManager:
         """Clique em botão da interface, no ritmo do arrasto que o cliente aceita.
 
         O botão só reage se o cursor ainda estiver em cima dele ao soltar."""
-        mouse_event = ctypes.windll.user32.mouse_event
-        down, up = MOUSE_FLAGS[button]
         with self.lock:
             self._move_cursor(*self.client_to_screen(pos))
             time.sleep(0.08)
-            mouse_event(down, 0, 0, 0, 0)
-            try:
+            with _pressed(button):
                 time.sleep(0.10)
-            finally:
-                mouse_event(up, 0, 0, 0, 0)
             time.sleep(0.10)
 
     def drag_with_cursor(self, start, end, steps: int = 12, duration: float = 0.2, quick: bool = False) -> bool:

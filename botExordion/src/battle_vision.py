@@ -239,20 +239,81 @@ def analyze_battle_list(frame, region, allowed=(), ignored=()):
     return BattleListSnapshot(tuple(rows), SelectorState.VALID, True, now, selected)
 
 
+def _colored(area):
+    high = area.max(axis=2).astype(np.int16)
+    low = area.min(axis=2).astype(np.int16)
+    return ((high - low) > 40) & (high > 70)
+
+
 def bar_percent(frame, rect):
     """Quanto da barra horizontal está preenchido (0-100), ou None sem imagem.
 
-    A parte vazia é escura ou cinza; a preenchida é colorida, em qualquer cor.
-    """
+    A parte preenchida é colorida de cima a baixo. A vazia é escura ou cinza, mas em
+    alguns clientes tem um reflexo azulado na metade de cima, que sozinho parece cor:
+    por isso a parte de baixo também precisa ser colorida."""
     if frame is None or rect is None:
         return None
     area = crop(frame, rect)
     if area.size == 0:
         return None
-    high = area.max(axis=2).astype(np.int16)
-    low = area.min(axis=2).astype(np.int16)
-    filled = ((high - low) > 40) & (high > 70)
-    hits = np.flatnonzero(filled.mean(axis=0) >= 0.5)
+    colored = _colored(area)
+    bottom = colored[-max(1, round(area.shape[0] * 0.4)):]
+    hits = np.flatnonzero((colored.mean(axis=0) >= 0.5) & (bottom.mean(axis=0) >= 0.5))
     if len(hits) == 0:
         return 0.0
     return round((int(hits[-1]) + 1) * 100.0 / area.shape[1], 1)
+
+
+BAR_MIN_RUN = 12
+BAR_MIN_WIDTH = 30
+BAR_MIN_HEIGHT = 3
+BAR_MAX_HEIGHT = 30
+
+
+def _longest_run(line):
+    edges = np.diff(np.concatenate(([0], line.astype(np.int8), [0])))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    if len(starts) == 0:
+        return 0, 0
+    best = int(np.argmax(ends - starts))
+    return int(starts[best]), int(ends[best])
+
+
+def find_bar(frame, rect, kind: str):
+    """Acha a barra dentro de uma seleção folgada e devolve [left, top, width, height].
+
+    Ícones, números e até a barra vizinha podem entrar na seleção: valem as linhas com um
+    trecho comprido de cor, e `kind` ("hp" ou "mana") desempata pela cor. None sem barra."""
+    area = crop(frame, rect)
+    if area.size == 0:
+        return None
+    colored = _colored(area)
+    runs = [_longest_run(line) for line in colored]
+    groups, current = [], []
+    for y, (start, end) in enumerate(runs + [(0, 0)]):
+        # O mesmo grupo enquanto o trecho continua em cima do anterior.
+        touches = not current or (start < runs[current[-1]][1] and end > runs[current[-1]][0])
+        if end - start >= BAR_MIN_RUN and touches:
+            current.append(y)
+            continue
+        if current:
+            groups.append(current)
+        current = [y] if end - start >= BAR_MIN_RUN else []
+    found = []
+    for rows in groups:
+        left, right = min(runs[y][0] for y in rows), max(runs[y][1] for y in rows)
+        height = len(rows)
+        if not BAR_MIN_HEIGHT <= height <= BAR_MAX_HEIGHT or right - left < max(BAR_MIN_WIDTH, height * 3):
+            continue
+        low_rows = rows[-max(1, round(height * 0.4)):]
+        pixels = area[low_rows][:, left:right][colored[low_rows][:, left:right]]
+        if len(pixels) == 0:
+            continue
+        red, green, blue = pixels.mean(axis=0)
+        is_blue = blue > red and blue > green
+        rank = (is_blue if kind == "mana" else not is_blue, red > green, right - left)
+        found.append((rank, [int(max(0, rect[0])) + left, int(max(0, rect[1])) + rows[0], right - left, height]))
+    if not found:
+        return None
+    rank, bar = max(found)
+    return bar if rank[0] else None

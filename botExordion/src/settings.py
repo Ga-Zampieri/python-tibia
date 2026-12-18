@@ -46,7 +46,10 @@ DEFAULT_PROFILE = {
     "training": {"mode": "summon", "region": None, "allowed_names": [], "ignored_names": [],
                  "normal_order": "balance",
                  "heal": {"enabled": False, "rune": None, "below": 30, "cooldown": 2.0}},
-    "fishing": {"rod": None, "waters": []},
+    # cells: centro dos quadradinhos de água dentro de area; accepted e rejected: aparências
+    # que a pessoa corrigiu (ver water.py). waters são os pontos do formato antigo.
+    "fishing": {"rod": None, "waters": [], "area": None, "cells": [], "accepted": [], "rejected": [],
+                "min_wait": 2.5, "max_wait": 6.0, "mistakes": True, "breaks": True},
     # grid: [left, top, colunas, linhas]; close: o X da janela; items e bags: desenhos aprendidos.
     # destination é a BP 1 e extra_destinations, as seguintes; routes: desenho -> BP, se não for a 1.
     "loot": {"grid": None, "destination": None, "extra_destinations": [], "routes": {}, "close": None,

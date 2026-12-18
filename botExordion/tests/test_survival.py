@@ -64,3 +64,20 @@ def test_unreadable_bar_never_triggers_a_rule():
     survival.tick(0, None, None)
 
     assert actions == []
+
+
+def test_most_serious_rule_acts_first():
+    survival, config, actions = make()
+    config["rules"][0].update(enabled=True, percent=50, action="exura")
+    config["rules"][1].update(enabled=True, percent=30, action="f1")
+
+    survival.tick(0, 20, None)
+
+    assert actions == ["f1", "exura"]
+
+
+def test_zero_hp_means_the_bar_is_covered():
+    survival, config, actions = make()
+    config["rules"][0].update(enabled=True, percent=50, action="f1")
+    survival.tick(0, 0.0, None)
+    assert actions == []

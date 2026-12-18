@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import battle_vision, loot
+from . import battle_vision, loot, water
 from .action_manager import PRIORITIES, ActionManager, key_to_vk, priority
 from .alarm import AlarmMonitor
 from .auto_hotkey import AutoHotkey, parse_interval
@@ -21,6 +21,7 @@ from .capture import capture_client, grab_visible_areas
 from .click_capture import ClickCapture
 from .fishing import Pesca
 from .hotkey_service import HotkeyService, combo_name
+from .mouse_buttons import is_button, normalize
 from .macros import MacroRunner
 from .rune_maker import RuneMaker
 from . import stacker
@@ -34,7 +35,7 @@ from .window_handler import getWindows, pick_game_window
 logger = logging.getLogger(__name__)
 
 BATTLE_SCAN_SECONDS = 1.5
-BARS_SCAN_SECONDS = 0.5
+BARS_SCAN_SECONDS = 0.25  # a cura depende disto
 WINDOW_SCAN_SECONDS = 2.0
 CAPTURE_TIMEOUT_SECONDS = 30
 SLOT_RADIUS = 12
@@ -46,13 +47,17 @@ MODULES = (
     ("loot", "Loot"),
     ("repeater", "Repetidor"),
     ("alarm", "Alarme"),
-    ("survival", "Sobrevivência"),
+    ("survival", "Auto Healing"),
     ("rune_maker", "Rune Maker"),
     ("stacker", "Pilhas"),
 )
 MODULE_TITLES = dict(MODULES)
 # Agem uma vez e terminam: o repetidor pode chamá-los de tempos em tempos.
 ONE_SHOT_MODULES = ("loot", "stacker")
+MACRO_KEY = "macro_key"  # no lugar do módulo, quando a tecla apertada vai para uma macro nova
+BAR_NAMES = {"hp_bar": ("hp", "HP"), "mana_bar": ("mana", "mana")}
+STAT_BARS = {"hp": "hp_bar", "mana": "mana_bar"}
+NEW_RULE = {"enabled": False, "stat": "hp", "op": "<", "percent": 50, "action": "", "cooldown": 1.0}
 
 
 def beep() -> None:
@@ -90,6 +95,9 @@ class BotController:
         self.survival_on = False
         self.hp = None
         self.mana = None
+        # A tela do Auto Healing liga isto enquanto está aberta, para mostrar a leitura ao vivo.
+        self.watch_bars = False
+        self._bars_live = False
         self.target_count = 0
         self.training_started_at = None
         self._click_capture = None
@@ -162,7 +170,8 @@ class BotController:
         self.profile = profile
         migrate_repeater(profile["repeater"])
         self.macros = MacroRunner(profile, self.log)
-        self.fishing = Pesca(profile["fishing"])
+        self.fishing = Pesca(profile["fishing"], self.log, get_frame=lambda: self._game_frame())
+        self.hp = self.mana = None
         self.machine = TrainingStateMachine(mode=TrainingMode(profile["training"]["mode"]))
         self.planner = AttackPlanner(self.machine)
         self.healer = HealPlanner()
@@ -323,7 +332,13 @@ class BotController:
             if not repeat and self._hotkey_allowed(module):
                 self._in_background(self._toggle_module, module)
         elif self.macros_on and name in self.profile["macros"] and self._game_in_front():
-            self._enqueue(name)
+            # Segurar a tecla repete, mas sem empilhar: ao soltar, a macro para junto.
+            if not (repeat and self._is_queued(name)):
+                self._enqueue(name)
+
+    def _is_queued(self, label: str) -> bool:
+        with self._actions.mutex:
+            return any(entry[3] == label for entry in self._actions.queue)
 
     def _hotkey_allowed(self, module: str) -> bool:
         if module != "loot":
@@ -351,7 +366,13 @@ class BotController:
         """A próxima tecla apertada, em qualquer janela, vira o atalho do módulo."""
         self.cancel_capture()
         self._hotkey_target = module
-        self._emit_prompt(f"Aperte o atalho de {MODULE_TITLES[module]}")
+        self._emit_prompt(f"Aperte a tecla ou o botão do mouse (M2 a M5) para {MODULE_TITLES[module]}")
+
+    def capture_macro_key(self) -> None:
+        """A próxima tecla, ou botão do mouse, vai para o campo da macro nova."""
+        self.cancel_capture()
+        self._hotkey_target = MACRO_KEY
+        self._emit_prompt("Aperte a tecla ou o botão do mouse (M2 a M5) da macro")
 
     def _cancel_hotkey_capture(self) -> None:
         if self._hotkey_target is not None:
@@ -360,6 +381,9 @@ class BotController:
 
     def _assign_hotkey(self, module: str, name: str, mods) -> None:
         self._emit_prompt(None)
+        if module == MACRO_KEY:
+            self.events.put(("macro_key", name))
+            return
         combo = combo_name(name, mods)
         owner = self._module_for(combo)
         if owner not in (None, module):
@@ -370,6 +394,8 @@ class BotController:
             return
         if len(name) == 1 and not {"ctrl", "alt"} & set(mods):
             self.log(f"Atenção: '{combo}' também dispara enquanto você digita, em qualquer janela.")
+        elif combo == "m2":
+            self.log("Atenção: M2 é o clique direito, e vai disparar em qualquer janela. Prefira Ctrl+M2, M4 ou M5.")
         self.profile["module_hotkeys"][module] = combo
         self.save()
         self.log(f"{MODULE_TITLES[module]}: atalho {combo.upper()}.")
@@ -393,7 +419,7 @@ class BotController:
         self.queue_action("macro", key, lambda: self.macros.execute(key))
 
     def _queue_heal(self, action: str) -> bool:
-        """Regras da Sobrevivência: na frente de tudo, e sem travar a leitura da tela."""
+        """Regras do Auto Healing: na frente de tudo, e sem travar a leitura da tela."""
         return self.queue_action("heal", action, lambda: self.run_action(action))
 
     def run_next_action(self, timeout: float = 0.5) -> bool:
@@ -448,8 +474,12 @@ class BotController:
         """Executa uma macro salva, uma tecla no jogo ou, senão, fala o texto."""
         if self.am is None:
             return False
-        if action in self.profile["macros"]:
-            return self.macros.execute(action)
+        macro = normalize(action)
+        if macro in self.profile["macros"]:
+            return self.macros.execute(macro)
+        if is_button(macro):
+            self.log(f"{macro.upper()} não tem macro salva: não há o que executar.")
+            return False
         if key_to_vk(action) is not None:
             return self.am.press_key(action)
         return self.am.send_text(action)
@@ -550,10 +580,11 @@ class BotController:
         if not on:
             self.fishing.stop()
             return True
-        if not self.fishing.start():
-            self.log("Capture a vara e ao menos uma água primeiro.")
+        missing = self.fishing.missing()
+        if missing:
+            self.log(f"Pesca: falta configurar {missing}.")
             return False
-        return True
+        return self.fishing.start()
 
     def _set_repeater(self, on: bool) -> bool:
         if not on:
@@ -599,6 +630,17 @@ class BotController:
         return True
 
     def _set_survival(self, on: bool) -> bool:
+        if on:
+            config = self.profile["survival"]
+            active = [rule for rule in config["rules"] if rule["enabled"]]
+            ready = [rule for rule in active if self.describe_rule(rule)[1]]
+            for rule in active:
+                text, ok = self.describe_rule(rule)
+                if not ok:
+                    self.log(f"Auto Healing: uma regra de {rule['stat'].upper()} não vai agir. {text}")
+            if not ready and not config["eat"]["enabled"] and not config["anti_idle"]["enabled"]:
+                self.log("Auto Healing: marque e complete ao menos uma regra primeiro.")
+                return False
         self.survival.reset()
         self.survival_on = on
         return True
@@ -611,6 +653,8 @@ class BotController:
         if missing:
             self.log(f"Rune maker: falta configurar {missing}.")
             return False
+        if self.profile["survival"]["mana_bar"]:
+            self._read_bars(self._game_frame())  # senão ele conjuraria antes da primeira leitura
         return self.rune_maker.start()
 
     # ---------- visão ----------
@@ -625,14 +669,24 @@ class BotController:
     def _needs_bars(self) -> bool:
         survival = self.profile["survival"]
         has_bar = survival["hp_bar"] or survival["mana_bar"]
-        return bool(has_bar and (self.survival_on or self.rune_maker.is_running))
+        return bool(has_bar and (self.survival_on or self.watch_bars or self.rune_maker.is_running))
+
+    def _read_bars(self, frame) -> None:
+        survival = self.profile["survival"]
+        self.hp = battle_vision.bar_percent(frame, survival["hp_bar"])
+        self.mana = battle_vision.bar_percent(frame, survival["mana_bar"])
+        self._bars_live = True
 
     def vision_tick(self, now: float) -> None:
         self._watch_window(now)
         if self.am is None:
             return
         scan_battle = (self.training_on or self.alarm_on) and now >= self._next_battle
-        scan_bars = self._needs_bars() and now >= self._next_bars
+        needs_bars = self._needs_bars()
+        if self._bars_live and not needs_bars:
+            self._bars_live = False
+            self.hp = self.mana = None  # ninguém está lendo: um número velho enganaria
+        scan_bars = needs_bars and now >= self._next_bars
         if scan_battle or scan_bars:
             survival = self.profile["survival"]
             areas = []
@@ -646,8 +700,7 @@ class BotController:
                 self._scan_battle(frame, now)
             if scan_bars:
                 self._next_bars = now + BARS_SCAN_SECONDS
-                self.hp = battle_vision.bar_percent(frame, survival["hp_bar"])
-                self.mana = battle_vision.bar_percent(frame, survival["mana_bar"])
+                self._read_bars(frame)
         if self.survival_on:
             self.survival.tick(now, self.hp, self.mana)
 
@@ -763,7 +816,7 @@ class BotController:
             self._click_capture.cancel()
 
     def capture_macro(self, key: str, mode: str) -> bool:
-        key = str(key).strip().lower()
+        key = normalize(key)
         if not key:
             self.log("Informe a hotkey antes de capturar.")
             return False
@@ -773,6 +826,8 @@ class BotController:
             return False
         if len(key) == 1:
             self.log(f"Atenção: '{key}' também dispara enquanto você digita no chat. Prefira teclas F.")
+        elif key == "m2":
+            self.log("Atenção: M2 é o clique direito: a macro sai toda vez que você usar ou abrir algo no jogo.")
 
         if mode != "drag":
             def save_rune(points):
@@ -802,19 +857,49 @@ class BotController:
         def done(points):
             self.profile["fishing"]["rod"] = points[0]
             self.log("Vara salva.")
+            self.events.put(("fishing", None))
         return self._begin_capture("Clique na vara de pesca", 1, done)
 
-    def capture_waters(self, count: int = 5) -> bool:
-        def done(points):
-            self.profile["fishing"]["waters"] = points
-            self.log(f"{len(points)} água(s) salva(s).")
-        return self._begin_capture("Clique nas águas", count, done)
+    def scan_fishing_area(self, screen_rect=None):
+        """Lê a área selecionada na tela (ou a já salva) e devolve os quadradinhos, para a
+        pessoa conferir. Nada é salvo até `save_fishing_area`."""
+        config = self.profile["fishing"]
+        rect = config["area"] if screen_rect is None else self._client_rect(screen_rect)
+        if not rect:
+            if screen_rect is None:
+                self.log("Pesca: selecione a área primeiro.")
+            return None
+        frame = self._game_frame()
+        if frame is None:
+            self.log("Sem imagem do jogo. Ele está minimizado?")
+            return None
+        scan = water.scan_area(frame, rect, config["accepted"], config["rejected"])
+        if not scan.cells:
+            self.log("Área muito pequena. Arraste por cima da água, cobrindo alguns SQMs.")
+            return None
+        return scan
+
+    def save_fishing_area(self, scan, chosen) -> bool:
+        """`chosen`: índices dos quadradinhos onde pode pescar."""
+        if not chosen:
+            self.log("Pesca: marque ao menos um ponto de água.")
+            return False
+        config = self.profile["fishing"]
+        config["accepted"], config["rejected"] = water.learn(scan, chosen, config["accepted"], config["rejected"])
+        config["area"] = list(scan.rect)
+        config["cells"] = [scan.cells[index].center for index in sorted(chosen)]
+        config["waters"] = []
+        self.save()
+        self.log(f"Pesca: área salva, {len(chosen)} ponto(s) de água.")
+        self.events.put(("fishing", None))
+        return True
 
     def reset_fishing(self) -> None:
         self.fishing.stop()
-        self.profile["fishing"]["rod"] = None
-        self.profile["fishing"]["waters"] = []
+        self.profile["fishing"].update(rod=None, waters=[], area=None, cells=[], accepted=[], rejected=[])
         self.save()
+        self.log("Pesca: vara, área e tipos de água apagados.")
+        self.events.put(("fishing", None))
 
     def capture_food(self) -> bool:
         def done(points):
@@ -1018,14 +1103,91 @@ class BotController:
                  f"{kinds.count('other')} ignorado(s).")
         return battle_vision.crop(frame, (left, top, *size)), slots
 
-    def set_region_from_screen(self, target: str, screen_rect) -> bool:
-        """Salva um retângulo da tela, relativo à janela do jogo."""
+    def _client_rect(self, screen_rect):
+        """Da tela para a janela do jogo, ou None, com aviso, se a seleção caiu fora dele."""
         if self.am is None:
             self.log("Abra o jogo ou escolha a janela em Ajustes.")
-            return False
+            return None
         left, top, width, height = screen_rect
-        client_left, client_top = self.am.screen_to_client((left, top))
-        rect = [client_left, client_top, width, height]
+        game_left, game_top, game_width, game_height = self.am.client_rect_on_screen()
+        if (left + width <= game_left or top + height <= game_top
+                or left >= game_left + game_width or top >= game_top + game_height):
+            self.log("A seleção ficou fora da janela do jogo. Arraste por cima dele, em qualquer monitor.")
+            return None
+        return [*self.am.screen_to_client((left, top)), width, height]
+
+    def _set_bar(self, target: str, rect) -> bool:
+        kind, name = BAR_NAMES[target]
+        frame = self._game_frame()
+        if frame is None:
+            self.log("Sem imagem do jogo. Ele está minimizado?")
+            return False
+        bar = battle_vision.find_bar(frame, rect, kind)
+        if bar is None:
+            self.log(f"Não achei a barra de {name} aí. Arraste por cima da barra reta, com ela cheia.")
+            return False
+        self.profile["survival"][target] = bar
+        self._next_bars = 0.0
+        self.save()
+        self.log(f"Barra de {name} salva, lendo {battle_vision.bar_percent(frame, bar):.0f}%.")
+        self.events.put(("survival", None))
+        return True
+
+    # ---------- regras do auto healing ----------
+
+    def describe_rule(self, rule: dict):
+        """(texto, pronta): o que a regra vai fazer, ou o que ainda falta nela."""
+        bar = STAT_BARS[rule["stat"]]
+        action = str(rule["action"]).strip()
+        if not self.profile["survival"][bar]:
+            return f"Falta selecionar a barra de {BAR_NAMES[bar][1]} no passo 1.", False
+        if not action:
+            return "Falta escolher o que usar.", False
+        macro = self.profile["macros"].get(normalize(action))
+        if macro is not None:
+            if macro["mode"] == "self" and not self.profile["player_position"]:
+                return f"Macro {action.upper()}: falta Capturar player, em Macros.", False
+            if macro["mode"] != "self":
+                return f"Macro {action.upper()} não usa em você: para curar, salve como Self use.", True
+            return f"Usa a macro {action.upper()} em você.", True
+        if key_to_vk(action) is not None:
+            return f"Aperta {action.upper()} no jogo (a hotkey do próprio cliente).", True
+        if is_button(normalize(action)):
+            return f"{action.upper()} não tem macro salva.", False
+        return f"Fala \"{action}\" no chat.", True
+
+    def add_rule(self) -> None:
+        self.profile["survival"]["rules"].append(dict(NEW_RULE))
+        self._rules_changed()
+
+    def remove_rule(self, index: int) -> None:
+        self.profile["survival"]["rules"].pop(index)
+        self._rules_changed()
+
+    def _rules_changed(self) -> None:
+        self.survival.reset_rules()
+        self.save()
+        self.events.put(("survival", None))
+
+    def test_rule(self, index: int) -> None:
+        """Faz agora o que a regra faria, para conferir sem precisar perder vida."""
+        rule = self.profile["survival"]["rules"][index]
+        if self.am is None:
+            self.log("Abra o jogo ou escolha a janela em Ajustes.")
+            return
+        text, _ = self.describe_rule(rule)
+        if not str(rule["action"]).strip():
+            self.log("Escolha o que a regra usa antes de testar.")
+            return
+        self.log(f"Testando: {text}")
+        self._queue_heal(rule["action"])
+
+    def set_region_from_screen(self, target: str, screen_rect) -> bool:
+        """Salva um retângulo da tela, relativo à janela do jogo."""
+        rect = self._client_rect(screen_rect)
+        if rect is None:
+            return False
+        _, _, width, height = rect
         if target == "loot":
             return self._set_loot_grid(rect)
         if target == "stacker":
@@ -1035,8 +1197,10 @@ class BotController:
                 self.log("Região muito pequena para a battle list.")
                 return False
             self.profile["training"]["region"] = rect
+        elif target in BAR_NAMES:
+            return self._set_bar(target, rect)
         else:
-            self.profile["survival"][target] = rect
+            raise ValueError(target)
         self.save()
         self.log("Região salva.")
         return True
@@ -1143,7 +1307,9 @@ class BotController:
         if fishing_on:
             fishing_detail = f"{self.fishing.attempts} tentativas"
         else:
-            fishing_detail = f"{len(profile['fishing']['waters'])} água(s)"
+            fishing_missing = self.fishing.missing()
+            points = len(profile["fishing"]["cells"] or profile["fishing"]["waters"])
+            fishing_detail = f"Falta {fishing_missing}" if fishing_missing else f"{points} ponto(s) de água"
 
         rules = sum(1 for rule in profile["survival"]["rules"] if rule["enabled"])
         vitals = []

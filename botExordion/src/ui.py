@@ -15,14 +15,16 @@ from tkinter import filedialog
 import customtkinter as ctk
 import win32gui
 from PIL import Image, ImageDraw, ImageTk
+from customtkinter.windows.widgets.scaling import ScalingTracker
 
 from .app_log import LOG_DIR
 from .battle_vision import signature_image
 from .bot import MODULE_TITLES, MODULES, BotController
 from .loot import decode_sprite, destination_of, destinations
-from .capture import virtual_screen_bounds
 from .overlay import GameOverlay
+from .region_picker import RegionPicker
 from .theme import ACCENT, ACCENT_DARK, BAG, BG, CARD, CARD_HOVER, DANGER, FONT, LINE, MUTED, TEXT
+from .water_editor import WaterEditor
 from .window_follow import follow_step, move_window, raise_without_focus, window_origin
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,40 @@ MINI_SIZE = (340, 48)
 
 MACRO_MODES = {"Normal": "normal", "Self use": "self", "Puxar item": "drag"}
 MACRO_LABELS = {value: key for key, value in MACRO_MODES.items()}
+
+
+PICK_SETTLE_MS = 120
+REGION_HINTS = {
+    "battle": "Arraste em volta da lista do Battle, sem o título.",
+    "loot": "Arraste por cima dos slots do loot, só a área dos itens.",
+    "stacker": "Arraste por cima dos slots da BP, só a área dos itens.",
+    "hp_bar": "Arraste por cima da barra reta de HP, ao lado do coração, com a vida cheia.",
+    "mana_bar": "Arraste por cima da barra reta de mana, embaixo da de HP, com a mana cheia.",
+    "fishing": "Arraste em volta da água. Pode pegar terra junto: você confere em seguida.",
+}
+
+
+def keep_scaling_valid():
+    """O Windows às vezes informa DPI zero (monitor desligando ou trocando). O customtkinter
+    dividiria por esse zero a cada movimento, e a janela não voltaria mais ao normal."""
+    original = ScalingTracker.get_window_dpi_scaling.__func__
+
+    def safe(cls, window):
+        value = original(cls, window)
+        return value if value > 0 else cls.window_dpi_scaling_dict.get(window) or 1.0
+    ScalingTracker.get_window_dpi_scaling = classmethod(safe)
+
+
+def healing_example():
+    """Desenho de como selecionar: a barra certa marcada, com o coração e o número em volta."""
+    image = Image.new("RGB", (300, 64), BG)
+    draw = ImageDraw.Draw(image)
+    for y, color, value in ((14, "#f16161", "525"), (40, "#6562f0", "361")):
+        draw.ellipse((32, y, 44, y + 10), fill=color)
+        draw.rounded_rectangle((56, y, 226, y + 10), 5, fill=color)
+        draw.text((240, y - 1), value, fill=MUTED)
+    draw.rectangle((50, 7, 232, 31), outline=ACCENT, width=2)
+    return image
 
 
 def font(size=13, weight="normal"):
@@ -88,6 +124,7 @@ class ExordionApp(ctk.CTk):
         self.mini = False
         self.log_open = False
         self._save_job = None
+        self._picker = None
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
@@ -179,6 +216,9 @@ class ExordionApp(ctk.CTk):
         self.current_page = name
         if name == "macros":
             self._fill_macro_list()  # uma captura pode ter terminado com a página fechada
+        self.bot.watch_bars = name == "survival"
+        if name == "survival":
+            self._fill_rules()  # as macros salvas podem ter mudado
         self.pages[name].grid(row=0, column=0, sticky="nsew")
 
     # ---------- componentes ----------
@@ -388,25 +428,70 @@ class ExordionApp(ctk.CTk):
 
     def _page_fishing(self):
         page = self._detail_page("Pesca")
-        card = self._section(page, "Pontos", "Roda em segundo plano, sem bloquear seu mouse.")
-        self._buttons(card, ("Capturar vara", self.bot.capture_rod), ("Capturar águas", self.bot.capture_waters))
+        config = self.bot.profile["fishing"]
+
+        card = self._section(page, "1. Vara", "Clique na vara de pesca, na mochila. Ela precisa ficar sempre nesse slot.")
+        self.rod_status = self._status_label(card)
+        self._buttons(card, ("Capturar vara", self.bot.capture_rod))
+
+        card = self._section(
+            page, "2. Área de água",
+            "Arraste um retângulo em volta da água. Pode pegar terra junto: o bot separa a água sozinho e "
+            "mostra o que achou, para você corrigir. Deixe o personagem parado onde vai pescar.")
+        self.water_status = self._status_label(card)
+        self._buttons(card, ("Selecionar área", self._select_fishing_area),
+                      ("Ver e corrigir", lambda: self._edit_fishing_area(self.bot.scan_fishing_area())))
+
+        card = self._section(
+            page, "3. Ritmo",
+            "A espera entre um arremesso e outro é sorteada entre os dois valores, quase sempre perto do menor. "
+            "O mínimo é 1 segundo.")
+        self._field(card, "Espera mínima (s)", config, "min_wait", float)
+        self._field(card, "Espera máxima (s)", config, "max_wait", float)
+        self._check(card, "Errar de vez em quando (pega a vara e desiste)", config, "mistakes")
+        self._check(card, "Fazer pausas de 12 a 40 s de tempos em tempos", config, "breaks")
+
+        card = self._section(page, "Recomeçar", "Apaga a vara, a área e os tipos de água ensinados.")
         self._buttons(card, ("Resetar pesca", self.bot.reset_fishing))
+        self._fill_fishing()
         return page
+
+    def _status_label(self, card):
+        label = ctk.CTkLabel(card, text="", font=font(12), text_color=MUTED, anchor="w", justify="left",
+                             wraplength=380)
+        self._place(card, label)
+        return label
+
+    def _fill_fishing(self):
+        config = self.bot.profile["fishing"]
+        done = bool(config["rod"])
+        set_text(self.rod_status, "✓ Vara capturada." if done else "✗ Falta capturar a vara.",
+                 ACCENT if done else DANGER)
+        if config["cells"]:
+            set_text(self.water_status, f"✓ {len(config['cells'])} ponto(s) de água na área.", ACCENT)
+        elif config["waters"]:
+            set_text(self.water_status, f"Usando {len(config['waters'])} água(s) do jeito antigo. "
+                                        "Selecione uma área para variar mais.", MUTED)
+        else:
+            set_text(self.water_status, "✗ Falta selecionar a área.", DANGER)
 
     def _page_macros(self):
         page = self._detail_page("Macros")
         profile = self.bot.profile
 
-        card = self._section(page, "Nova macro", "As hotkeys só disparam com o jogo em primeiro plano.")
-        key_var = tk.StringVar(value="f5")
+        card = self._section(page, "Nova macro", "Clique em Definir e aperte a tecla ou o botão do mouse: M3 é a rodinha, "
+                                                 "M4 e M5 são os laterais e M2 é o direito. Ou digite o nome ao lado. "
+                                                 "As hotkeys só disparam com o jogo em primeiro plano.")
+        key_var = self.macro_key_var = tk.StringVar(value="f5")
         mode_var = tk.StringVar(value="Normal")
         row = ctk.CTkFrame(card, fg_color="transparent")
-        row.columnconfigure(1, weight=1)
-        ctk.CTkEntry(row, textvariable=key_var, width=70, height=30, font=font(13), fg_color=BG,
-                     border_color=LINE, text_color=TEXT).grid(row=0, column=0, padx=(0, 8))
+        row.columnconfigure(2, weight=1)
+        ctk.CTkEntry(row, textvariable=key_var, width=56, height=30, font=font(13), fg_color=BG,
+                     border_color=LINE, text_color=TEXT).grid(row=0, column=0, padx=(0, 4))
+        self._ghost_button(row, "Definir", self.bot.capture_macro_key, width=60).grid(row=0, column=1, padx=(0, 8))
         ctk.CTkSegmentedButton(row, values=list(MACRO_MODES), variable=mode_var, font=font(12),
                                selected_color=ACCENT_DARK, selected_hover_color=ACCENT_DARK,
-                               unselected_color=BG, unselected_hover_color=CARD_HOVER).grid(row=0, column=1, sticky="ew")
+                               unselected_color=BG, unselected_hover_color=CARD_HOVER).grid(row=0, column=2, sticky="ew")
         self._place(card, row)
         self._buttons(card, ("Capturar", lambda: self.bot.capture_macro(key_var.get(), MACRO_MODES[mode_var.get()])),
                       ("Capturar player", self.bot.capture_player))
@@ -696,10 +781,35 @@ class ExordionApp(ctk.CTk):
         return page
 
     def _page_survival(self):
-        page = self._detail_page("Sobrevivência")
+        page = self._detail_page("Auto Healing")
         config = self.bot.profile["survival"]
 
-        card = self._section(page, "Comer")
+        card = self._section(
+            page, "1. Mostre onde estão as barras",
+            "Com a vida e a mana cheias, clique no botão e arraste por cima da barra reta, a que fica ao lado do "
+            "coração. Pode sobrar em volta: o bot encontra a barra sozinho.")
+        example = healing_example()
+        self._place(card, ctk.CTkLabel(card, text="", image=ctk.CTkImage(example, size=example.size)))
+        for mark, color, text in (
+                ("✓", ACCENT, "A barra vermelha (HP) e a azul (mana), de ponta a ponta."),
+                ("✗", DANGER, "Os arcos em volta do personagem."),
+                ("✗", DANGER, "A barrinha verde em cima do nome."),
+        ):
+            self._place(card, ctk.CTkLabel(card, text=f"{mark}  {text}", font=font(12), text_color=color, anchor="w"))
+        self._buttons(card, ("Selecionar HP", lambda: self._select_region("hp_bar")),
+                      ("Selecionar mana", lambda: self._select_region("mana_bar")))
+        self.bar_labels = {"hp": self._status_label(card), "mana": self._status_label(card)}
+
+        self.rule_list = self._section(
+            page, "2. Diga quando e o que usar",
+            "Em \"usar\", escolha uma macro salva ou digite uma tecla (f1) ou uma magia (exura). "
+            "Testar faz na hora, sem esperar perder vida. Marque a caixa para a regra valer.")
+        self._fill_rules()
+
+        card = self._section(page, "3. Ligue", "O interruptor do Auto Healing fica na tela inicial, e o atalho, em "
+                                                "Ajustes. Comer e anti-idle, abaixo, ligam junto com ele.")
+
+        card = self._section(page, "Comer", "Clica na comida de tempos em tempos.")
         self._check(card, "Comer automaticamente", config["eat"], "enabled")
         self._field(card, "Intervalo (s)", config["eat"], "interval", float)
         self._buttons(card, ("Capturar comida", self.bot.capture_food))
@@ -707,61 +817,110 @@ class ExordionApp(ctk.CTk):
         card = self._section(page, "Anti-idle", "Vira o personagem para não ser desconectado.")
         self._check(card, "Ativar anti-idle", config["anti_idle"], "enabled")
         self._field(card, "Intervalo (s)", config["anti_idle"], "interval", float)
-
-        card = self._section(page, "Barras", "Selecione cada barra cheia, de ponta a ponta.")
-        self._buttons(card, ("Selecionar HP", lambda: self._select_region("hp_bar")),
-                      ("Selecionar mana", lambda: self._select_region("mana_bar")))
-
-        card = self._section(
-            page, "Regras",
-            "A ação pode ser uma macro salva, uma tecla ou uma magia (ex.: exura).",
-        )
-        for rule in config["rules"]:
-            self._rule_row(card, rule)
         return page
 
-    def _rule_row(self, card, rule):
-        row = ctk.CTkFrame(card, fg_color="transparent")
-        row.columnconfigure(4, weight=1)
+    def _fill_rules(self):
+        for child in self.rule_list.winfo_children()[2:]:  # mantém título e dica
+            child.destroy()
+        self.rule_labels = []
+        for index, rule in enumerate(self.bot.profile["survival"]["rules"]):
+            self._rule_row(index, rule)
+        self._buttons(self.rule_list, ("Adicionar regra", self.bot.add_rule))
+        self._show_healing()
+
+    def _rule_row(self, index, rule):
+        box = ctk.CTkFrame(self.rule_list, fg_color=BG, corner_radius=8)
+        box.columnconfigure(0, weight=1)
+        first, second = (ctk.CTkFrame(box, fg_color="transparent") for _ in range(2))
+        first.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
+        second.grid(row=1, column=0, sticky="ew", padx=8, pady=2)
+
+        def word(parent, text):
+            ctk.CTkLabel(parent, text=text, font=font(12), text_color=MUTED).pack(side="left", padx=3)
+
+        def menu(parent, options, key, width):
+            def changed(label):
+                rule[key] = options[label]
+                self.bot.save()
+                self._show_healing()
+            widget = ctk.CTkOptionMenu(parent, values=list(options), command=changed, width=width, height=30,
+                                       font=font(12), fg_color=CARD, button_color=LINE,
+                                       button_hover_color=CARD_HOVER)
+            widget.set(next(label for label, value in options.items() if value == rule[key]))
+            widget.pack(side="left", padx=2)
+
+        def number(parent, key, width):
+            var = tk.StringVar(value=f"{float(rule[key]):g}")
+
+            def changed(*_):
+                try:
+                    value = float(var.get().replace(",", "."))
+                except ValueError:
+                    return
+                if value >= 0:  # também recusa "nan", que nunca dispararia
+                    rule[key] = value
+                    self._save_soon()
+            var.trace_add("write", changed)
+            ctk.CTkEntry(parent, textvariable=var, width=width, height=30, font=font(12), fg_color=CARD,
+                         border_color=LINE, text_color=TEXT).pack(side="left", padx=2)
+
         enabled = tk.BooleanVar(value=bool(rule["enabled"]))
 
         def toggled():
             rule["enabled"] = bool(enabled.get())
             self.bot.save()
+            self._show_healing()
 
-        ctk.CTkCheckBox(row, text="", width=24, variable=enabled, command=toggled, fg_color=ACCENT,
-                        hover_color=ACCENT_DARK, checkmark_color=BG, border_color=MUTED).grid(row=0, column=0)
+        ctk.CTkCheckBox(first, text="Se", width=44, variable=enabled, command=toggled, font=font(12),
+                        text_color=TEXT, fg_color=ACCENT, hover_color=ACCENT_DARK, checkmark_color=BG,
+                        border_color=MUTED).pack(side="left")
+        menu(first, {"HP": "hp", "Mana": "mana"}, "stat", 76)
+        word(first, "estiver")
+        menu(first, {"abaixo de": "<", "acima de": ">"}, "op", 100)
+        number(first, "percent", 46)
+        word(first, "%")
 
-        def menu(column, values, key, width):
-            def changed(value):
-                rule[key] = value.lower()
-                self.bot.save()
-            widget = ctk.CTkOptionMenu(row, values=values, command=changed, width=width, height=30, font=font(12),
-                                       fg_color=BG, button_color=LINE, button_hover_color=CARD_HOVER)
-            widget.set(rule[key].upper() if key == "stat" else rule[key])
-            widget.grid(row=0, column=column, padx=2)
+        word(second, "usar")
+        action = tk.StringVar(value=rule["action"])
 
-        menu(1, ["HP", "MANA"], "stat", 74)
-        menu(2, ["<", ">"], "op", 50)
+        def action_changed(*_):
+            rule["action"] = action.get().strip()
+            self._save_soon()
+            self._show_healing()
 
-        def entry(column, key, width, cast, placeholder=""):
-            var = tk.StringVar(value=str(rule[key]))
+        action.trace_add("write", action_changed)
+        macros = sorted(self.bot.profile["macros"], key=natural_key)
+        ctk.CTkComboBox(second, values=macros or ["f1"], variable=action, width=110, height=30, font=font(12),
+                        fg_color=CARD, border_color=LINE, button_color=LINE, text_color=TEXT).pack(side="left", padx=2)
+        word(second, "a cada")
+        number(second, "cooldown", 46)
+        word(second, "s")
+        self._ghost_button(second, "✕", lambda: self.bot.remove_rule(index), width=28).pack(side="right")
+        self._ghost_button(second, "Testar", lambda: self.bot.test_rule(index), width=56).pack(side="right", padx=4)
 
-            def changed(*_):
-                try:
-                    rule[key] = cast(var.get())
-                except ValueError:
-                    return
-                self._save_soon()
+        label = ctk.CTkLabel(box, text="", font=font(12), text_color=MUTED, anchor="w", justify="left", wraplength=350)
+        label.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 6))
+        self.rule_labels.append((rule, label))
+        self._place(self.rule_list, box)
 
-            var.trace_add("write", changed)
-            widget = ctk.CTkEntry(row, textvariable=var, width=width, height=30, font=font(12), fg_color=BG,
-                                  border_color=LINE, text_color=TEXT, placeholder_text=placeholder)
-            widget.grid(row=0, column=column, padx=2, sticky="ew")
-
-        entry(3, "percent", 44, float)
-        entry(4, "action", 90, str.strip)
-        self._place(card, row)
+    def _show_healing(self):
+        """Leitura ao vivo das barras e o que cada regra vai fazer."""
+        survival = self.bot.profile["survival"]
+        for stat, key, value in (("hp", "hp_bar", self.bot.hp), ("mana", "mana_bar", self.bot.mana)):
+            name = "HP" if stat == "hp" else "Mana"
+            if not survival[key]:
+                text, color = f"✗ {name}: falta selecionar.", DANGER if stat == "hp" else MUTED
+            elif value is None:
+                text, color = f"{name}: sem imagem do jogo agora.", MUTED
+            else:
+                text, color = f"✓ {name}: lendo {value:.0f}% agora. Bate com o jogo? Se não, selecione de novo.", ACCENT
+            set_text(self.bar_labels[stat], text, color)
+        for rule, label in self.rule_labels:
+            text, ready = self.bot.describe_rule(rule)
+            if not rule["enabled"]:
+                set_text(label, f"Desligada. {text}", MUTED)
+            else:
+                set_text(label, f"{'✓' if ready else '✗'} {text}", ACCENT if ready else DANGER)
 
     def _page_rune_maker(self):
         page = self._detail_page("Rune Maker")
@@ -804,7 +963,7 @@ class ExordionApp(ctk.CTk):
         self.hotkey_list = self._section(
             page, "Atalhos",
             "Ligam e desligam o módulo em qualquer janela; o Loot só age com o jogo na frente. "
-            "Vale Ctrl, Alt e Shift. ESC sempre para tudo.",
+            "Vale Ctrl, Alt, Shift e os botões do mouse M2 a M5. ESC sempre para tudo.",
         )
         self._fill_hotkeys()
 
@@ -902,38 +1061,42 @@ class ExordionApp(ctk.CTk):
             self._build_pages()
 
     def _select_region(self, target):
-        left, top, width, height = virtual_screen_bounds()
-        overlay = tk.Toplevel(self)
-        overlay.overrideredirect(True)
-        overlay.attributes("-topmost", True)
-        overlay.attributes("-alpha", 0.3)
-        overlay.geometry(f"{width}x{height}{left:+d}{top:+d}")
-        canvas = tk.Canvas(overlay, cursor="crosshair", bg="black", highlightthickness=0)
-        canvas.pack(fill="both", expand=True)
-        start = {}
+        self._pick_region(REGION_HINTS[target], lambda rect: self.bot.set_region_from_screen(target, rect))
 
-        def press(event):
-            start.update(x=event.x_root, y=event.y_root)
-            start["id"] = canvas.create_rectangle(event.x, event.y, event.x, event.y, outline=ACCENT, width=2)
+    def _pick_region(self, hint, on_rect):
+        if self.bot.am is None:
+            self.bot.log("Abra o jogo ou escolha a janela em Ajustes.")
+            return
+        if self.bot.am.is_minimized():
+            self.bot.log("O jogo está minimizado. Abra a janela dele e selecione de novo.")
+            return
+        if self._picker is not None and not self._picker.finished:
+            return
 
-        def move(event):
-            if "id" in start:
-                canvas.coords(start["id"], start["x"] - left, start["y"] - top, event.x, event.y)
+        def picked(rect):
+            self.attributes("-alpha", 1.0)
+            if rect is None:
+                self.bot.log("Seleção cancelada.")
+                return
+            # Depois de a tela escurecida sumir: sem PrintWindow, ela sairia na imagem.
+            self.after(PICK_SETTLE_MS, lambda: on_rect(rect))
 
-        def release(event):
-            overlay.destroy()
-            if "id" in start:
-                self.bot.set_region_from_screen(target, (
-                    min(start["x"], event.x_root), min(start["y"], event.y_root),
-                    abs(event.x_root - start["x"]), abs(event.y_root - start["y"]),
-                ))
+        # O bot fica por cima do jogo e taparia o que a pessoa quer selecionar.
+        self.attributes("-alpha", 0.0)
+        try:
+            self._picker = RegionPicker(self, hint, self.bot.am.client_rect_on_screen(), picked)
+        except Exception:
+            self.attributes("-alpha", 1.0)
+            raise
 
-        canvas.bind("<ButtonPress-1>", press)
-        canvas.bind("<B1-Motion>", move)
-        canvas.bind("<ButtonRelease-1>", release)
-        canvas.bind("<ButtonPress-3>", lambda _event: overlay.destroy())
-        overlay.bind("<Escape>", lambda _event: overlay.destroy())
-        overlay.focus_force()
+    def _select_fishing_area(self):
+        def selected(rect):
+            self._edit_fishing_area(self.bot.scan_fishing_area(rect))
+        self._pick_region(REGION_HINTS["fishing"], selected)
+
+    def _edit_fishing_area(self, scan):
+        if scan is not None:
+            WaterEditor(self, scan, self.bot.save_fishing_area)
 
     def _preview_battle_list(self):
         pixels, snapshot = self.bot.test_capture()
@@ -1038,6 +1201,12 @@ class ExordionApp(ctk.CTk):
                 self._fill_stacker()
             elif kind == "repeater":
                 self._fill_repeater()
+            elif kind == "fishing":
+                self._fill_fishing()
+            elif kind == "survival":
+                self._fill_rules()
+            elif kind == "macro_key":
+                self.macro_key_var.set(payload)
             elif kind == "names":
                 self._fill_names()
             elif kind == "alarm":
@@ -1058,7 +1227,7 @@ class ExordionApp(ctk.CTk):
     def _follow_step(self):
         config = self.bot.profile["follow_game"]
         am = self.bot.am
-        if not config["enabled"] or am is None or am.is_minimized() or self.state() != "normal":
+        if not config["enabled"] or am is None or not am.is_valid() or am.is_minimized() or self.state() != "normal":
             self._last_game = None  # ao voltar, o bot reaparece no lugar de sempre
             self._game_was_front = False
             return
@@ -1081,6 +1250,8 @@ class ExordionApp(ctk.CTk):
         try:
             status = self.bot.status()
             self._show_status(status)
+            if self.current_page == "survival":
+                self._show_healing()
             self.overlay.show(self.bot.overlay_state(status))
         except Exception:
             logger.exception("Erro ao atualizar o status")
@@ -1109,6 +1280,7 @@ class ExordionApp(ctk.CTk):
 
 
 def run_ui() -> None:
+    keep_scaling_valid()
     bot = BotController()
     app = ExordionApp(bot)
     bot.start()

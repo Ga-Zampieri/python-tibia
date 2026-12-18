@@ -16,15 +16,21 @@ class Survival:
     def reset(self) -> None:
         self._next_eat = 0.0
         self._next_idle = None
-        self._rule_ready = {}
         self._turn_up = True
+        self.reset_rules()
+
+    def reset_rules(self) -> None:
+        self._rule_ready = {}
 
     def tick(self, now: float, hp, mana) -> None:
         if self.am is None:
             return
         self._eat(now)
         self._anti_idle(now)
-        for index, rule in enumerate(self.config["rules"]):
+        # A regra mais grave primeiro: com 20% de vida, a de "abaixo de 30" age antes da de 50.
+        rules = sorted(enumerate(self.config["rules"]),
+                       key=lambda item: float(item[1]["percent"]) * (1 if item[1]["op"] == "<" else -1))
+        for index, rule in rules:
             self._apply_rule(index, rule, now, hp, mana)
 
     def _eat(self, now: float) -> None:
@@ -50,8 +56,8 @@ class Survival:
         if not rule["enabled"] or not rule["action"]:
             return
         value = hp if rule["stat"] == "hp" else mana
-        if value is None:
-            return
+        if value is None or (rule["stat"] == "hp" and value <= 0):
+            return  # HP zerado é barra coberta ou tela de login, não é hora de curar
         limit = float(rule["percent"])
         triggered = value < limit if rule["op"] == "<" else value > limit
         if triggered and now >= self._rule_ready.get(index, 0.0):

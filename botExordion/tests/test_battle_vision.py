@@ -220,3 +220,27 @@ def test_target_is_found_with_the_mouse_over_it():
 def test_mouse_over_without_target_is_not_a_target():
     snapshot = read_print(Path(__file__).parent / "assets" / "battle_hover.png")
     assert snapshot.selected_index is None
+
+
+STATUS_BARS = Path(__file__).parent / "assets" / "status_bars.png"
+
+
+def test_loose_selection_finds_each_bar_of_the_real_client():
+    """Coração, números e a barra vizinha entram na seleção. A mana está em uns 37%, e a
+    parte vazia tem um reflexo azul que já foi lido como cheia."""
+    frame = np.array(Image.open(STATUS_BARS).convert("RGB"))
+    everything = (0, 0, 160, 50)
+    hp = battle_vision.find_bar(frame, everything, "hp")
+    mana = battle_vision.find_bar(frame, everything, "mana")
+
+    assert hp[1] + hp[3] <= mana[1]
+    assert bar_percent(frame, hp) == 100.0
+    assert 35 <= bar_percent(frame, mana) <= 40
+
+
+def test_no_bar_where_there_is_none():
+    frame = np.full((60, 200, 3), 40, dtype=np.uint8)
+    assert battle_vision.find_bar(frame, (0, 0, 200, 60), "hp") is None
+    frame[20:30, 20:150] = (60, 60, 220)
+    assert battle_vision.find_bar(frame, (0, 0, 200, 60), "hp") is None
+    assert battle_vision.find_bar(frame, (0, 0, 200, 60), "mana") == [20, 20, 130, 10]

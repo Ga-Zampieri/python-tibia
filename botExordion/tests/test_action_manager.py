@@ -299,3 +299,16 @@ def test_diagnostic_mode_logs_each_action(monkeypatch, caplog):
     with caplog.at_level("INFO"):
         action_manager.click_item(am, (5, 6), "right")
     assert "clique right (5, 6) por mensagem" in caplog.text
+
+
+def test_hotkey_buttons_pass_while_the_mouse_is_held(monkeypatch):
+    """Engolir o soltar do M4 deixaria o botão preso, e o próximo aperto não contaria."""
+    import pynput.mouse
+    FakeListener.made = []
+    monkeypatch.setattr(pynput.mouse, "Listener", FakeListener)
+    blocker = action_manager.MouseBlocker()
+    assert blocker.start()
+    hook = FakeListener.made[0].filter
+    for message in (0x0207, 0x0208, 0x020B, 0x020C):
+        assert hook(message, SimpleNamespace(flags=0)) is True
+    assert not blocker._swallowed

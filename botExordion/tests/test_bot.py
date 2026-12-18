@@ -241,6 +241,7 @@ def test_module_without_hotkey_ignores_a_bare_modifier_combo(bot):
 
 
 def test_captured_hotkey_is_saved_and_works(bot):
+    bot.profile["survival"]["eat"]["enabled"] = True
     bot.capture_module_hotkey("survival")
     bot.on_key("f3", {"shift", "ctrl"})
 
@@ -864,3 +865,128 @@ def test_stacker_preview_marks_each_slot(bot):
     assert pixels.shape[:2] == (loot.PITCH * 4 + loot.SLOT, loot.PITCH * 3 + loot.SLOT)
     assert [(group, full) for _, _, group, full in slots] == [(0, False)] * 6 + [(0, True), (None, False)]
     assert any("6 aberta(s), 1 cheia(s)" in message for message in drain_logs(bot))
+
+
+# ---------- botões do mouse ----------
+
+def test_mouse_button_runs_a_macro_and_toggles_a_module(bot):
+    bot.profile["macros"]["m4"] = {"mode": "normal", "pos": [1, 2], "end": None}
+    bot.macros_on = True
+    bot.on_key("m4")
+    assert drain(bot) == ["m4"]
+
+    bot.capture_module_hotkey("macros")
+    bot.on_key("m5", {"ctrl"})
+    assert bot.profile["module_hotkeys"]["macros"] == "ctrl+m5"
+    bot.on_key("m5", {"ctrl"})
+    assert bot.macros_on is False
+
+
+def test_key_for_a_new_macro_goes_to_the_screen_and_runs_nothing(bot):
+    bot.macros_on = True
+    bot.capture_macro_key()
+    bot.on_key("f5")
+    assert drain(bot) == []
+    events = [bot.events.get_nowait() for _ in range(bot.events.qsize())]
+    assert ("macro_key", "f5") in events
+
+
+def test_button_without_a_macro_is_never_spoken_in_the_chat(bot):
+    assert bot.run_action("M4") is False
+    assert bot.am.calls == []
+
+
+def test_holding_a_key_does_not_pile_up_macros(bot):
+    bot.macros_on = True
+    bot.on_key("f5")
+    for _ in range(5):
+        bot.on_key("f5", repeat=True)
+    assert drain(bot) == ["f5"]
+
+
+# ---------- auto healing ----------
+
+def bars_frame():
+    frame = np.full((600, 800, 3), 30, dtype=np.uint8)
+    frame[20:30, 100:200] = (220, 60, 60)
+    frame[40:50, 100:150] = (60, 60, 220)
+    return frame
+
+
+def test_bar_selection_snaps_to_the_bar(bot):
+    bot.frames["frame"] = bars_frame()
+    assert bot.set_region_from_screen("hp_bar", (190, 60, 130, 45)) is True
+    assert bot.profile["survival"]["hp_bar"] == [100, 20, 100, 10]
+
+
+def test_bar_selection_refuses_what_is_not_a_bar(bot):
+    bot.frames["frame"] = bars_frame()
+    assert bot.set_region_from_screen("hp_bar", (400, 300, 100, 40)) is False
+    assert bot.set_region_from_screen("hp_bar", (-1500, 60, 130, 45)) is False  # outro monitor
+    assert bot.profile["survival"]["hp_bar"] is None
+
+
+def test_healing_does_not_turn_on_with_nothing_ready(bot):
+    rule = bot.profile["survival"]["rules"][0]
+    rule.update(enabled=True, action="f5")
+    assert bot.set_module("survival", True) is False
+    bot.profile["survival"]["hp_bar"] = [100, 20, 100, 10]
+    assert bot.set_module("survival", True) is True
+
+
+def test_each_rule_says_what_it_will_do(bot):
+    rule = bot.profile["survival"]["rules"][0]
+    assert bot.describe_rule(rule)[1] is False  # sem barra
+    bot.profile["survival"]["hp_bar"] = [100, 20, 100, 10]
+    assert bot.describe_rule(rule)[1] is False  # sem ação
+    bot.profile["macros"]["m4"] = {"mode": "self", "pos": [1, 2], "end": None}
+    rule["action"] = "M4"
+    assert bot.describe_rule(rule)[1] is False  # sem a posição do player
+    bot.profile["player_position"] = [5, 5]
+    assert bot.describe_rule(rule)[1] is True
+    for action in ("f1", "exura"):
+        rule["action"] = action
+        assert bot.describe_rule(rule)[1] is True
+
+
+def test_bars_are_read_while_the_screen_is_open_and_forgotten_after(bot):
+    bot.frames["frame"] = bars_frame()
+    bot.profile["survival"]["hp_bar"] = [100, 20, 100, 10]
+    bot.watch_bars = True
+    bot.vision_tick(1.0)
+    assert bot.hp == 100.0
+    bot.watch_bars = False
+    bot.vision_tick(2.0)
+    assert bot.hp is None
+
+
+def test_rules_can_be_added_tested_and_removed(bot):
+    before = len(bot.profile["survival"]["rules"])
+    bot.add_rule()
+    rule = bot.profile["survival"]["rules"][-1]
+    rule["action"] = "f2"
+    bot.test_rule(before)
+    assert bot.run_next_action(timeout=0) and bot.am.calls == [("key", "f2")]
+    bot.remove_rule(before)
+    assert len(bot.profile["survival"]["rules"]) == before
+
+
+# ---------- área de pesca ----------
+
+def test_fishing_area_is_scanned_checked_and_saved(bot):
+    frame = np.zeros((600, 800, 3), dtype=np.uint8)
+    frame[:, :] = (85, 107, 41)
+    frame[96:192, 96:240] = (5, 22, 160)
+    bot.frames["frame"] = frame
+
+    assert bot.scan_fishing_area((-3000, 0, 100, 100)) is None
+    scan = bot.scan_fishing_area((100 + 48, 50 + 48, 288, 240))
+    chosen = {index for index, cell in enumerate(scan.cells) if cell.water}
+    assert len(chosen) == 6 * 4
+    assert bot.profile["fishing"]["cells"] == []  # nada salvo antes de a pessoa confirmar
+
+    assert bot.save_fishing_area(scan, set()) is False
+    assert bot.save_fishing_area(scan, chosen) is True
+    assert all(96 <= x < 240 and 96 <= y < 192 for x, y in bot.profile["fishing"]["cells"])
+    bot.reset_fishing()
+    assert bot.profile["fishing"]["cells"] == []

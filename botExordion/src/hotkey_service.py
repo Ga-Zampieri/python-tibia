@@ -1,9 +1,11 @@
-"""Um único listener global de teclado para o app inteiro."""
+"""Teclado e botões do mouse, num lugar só para o app inteiro."""
 from __future__ import annotations
 
 import logging
 
 from pynput import keyboard
+
+from .mouse_buttons import ButtonWatcher
 
 logger = logging.getLogger(__name__)
 
@@ -47,13 +49,16 @@ class HotkeyService:
         self.on_key = on_key
         self._held = {}
         self._listener = None
+        self._buttons = ButtonWatcher(self._on_button)
 
     def start(self) -> None:
         self._listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         self._listener.daemon = True
         self._listener.start()
+        self._buttons.start()
 
     def stop(self) -> None:
+        self._buttons.stop()
         if self._listener is not None:
             self._listener.stop()
             self._listener = None
@@ -65,7 +70,14 @@ class HotkeyService:
         name = key_name(key)
         if key in MODIFIERS or not name:
             return
-        mods = {MODIFIERS[held] for held in self._held.values() if held in MODIFIERS}
+        self._report(name, repeat)
+
+    def _on_button(self, name: str) -> None:
+        self._report(name, False)
+
+    def _report(self, name: str, repeat: bool) -> None:
+        # list(): o mouse chama de outra thread, e o teclado pode mudar o dicionário no meio.
+        mods = {MODIFIERS[held] for held in list(self._held.values()) if held in MODIFIERS}
         try:
             self.on_key(name, mods, repeat)
         except Exception:
